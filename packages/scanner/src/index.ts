@@ -48,7 +48,7 @@ export async function scan(urlInput: string): Promise<ScanResult> {
     const headers = Object.fromEntries(Object.entries(response.headers()).map(([k, v]) => [k.toLowerCase(), v]));
     const context: AuditContext = { url: page.url(), html, document, headers, status: response.status() };
     const ruleResults = [...await runRules(context), ...quality(context)];
-    for (const v of axeResults.violations) ruleResults.push({ ruleId: `AXE-${v.id}`, status: 'FAIL', severity: axeSeverity(v.impact), message: v.help, recommendation: v.helpUrl, evidence: v.nodes.map((n: any) => ({ url: page.url(), selector: n.target.join(', '), element: n.html, message: n.failureSummary || v.description })) });
+    for (const v of axeResults.violations) ruleResults.push({ ruleId: `AXE-${v.id}`, status: 'FAIL', severity: axeSeverity(v.impact), message: v.help, recommendation: v.helpUrl, evidence: v.nodes.map((n: axe.NodeResult) => ({ url: page.url(), selector: n.target.join(', '), element: n.html, message: n.failureSummary || v.description })) });
     await ctx.close();
     const counts = { passed: 0, failed: 0, warnings: 0, manual: 0, errors: 0 };
     for (const x of ruleResults) { if (x.status === 'PASS') counts.passed++; if (x.status === 'FAIL') counts.failed++; if (x.status === 'WARNING') counts.warnings++; if (x.status === 'MANUAL') counts.manual++; if (x.status === 'ERROR') counts.errors++; }
