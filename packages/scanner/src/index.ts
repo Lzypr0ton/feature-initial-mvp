@@ -13,7 +13,7 @@ async function getBrowser() { return browser ??= await chromium.launch({ headles
 const quality = (c: AuditContext): RuleResult[] => {
   const r = (id: string, status: RuleResult['status'], severity: RuleResult['severity'], message: string, recommendation: string, evidence: RuleResult['evidence'] = []) => ({ ruleId: id, status, severity, message, recommendation, evidence });
   const d = c.document, duplicate = d.ids.filter((x, i, a) => a.indexOf(x) !== i);
-  return [
+  const results = [
     r('QUALITY-DUPLICATE-ID', duplicate.length ? 'FAIL' : 'PASS', 'HIGH', duplicate.length ? `Duplicate IDs: ${[...new Set(duplicate)].join(', ')}` : 'No duplicate IDs detected.', 'Use unique id values.', duplicate.map(x => ({ url: c.url, selector: '#' + x, element: '', message: 'Duplicate id.' }))),
     r('QUALITY-META-DESCRIPTION', d.metaDescription ? 'PASS' : 'WARNING', 'LOW', d.metaDescription ? 'Meta description is present.' : 'Meta description is absent.', 'Add a concise meta description.'),
     r('QUALITY-VIEWPORT', d.viewport ? 'PASS' : 'WARNING', 'MEDIUM', d.viewport ? 'Viewport meta tag is present.' : 'Viewport meta tag is absent.', 'Add a responsive viewport meta tag.'),
@@ -22,6 +22,8 @@ const quality = (c: AuditContext): RuleResult[] => {
     r('SECURITY-HTTPS', c.url.startsWith('https:') ? 'PASS' : 'WARNING', 'HIGH', c.url.startsWith('https:') ? 'Target uses HTTPS.' : 'Target does not use HTTPS.', 'Serve the website over HTTPS.'),
     r('SECURITY-HEADERS', ['content-security-policy', 'x-content-type-options', 'referrer-policy'].every(h => c.headers[h]) ? 'PASS' : 'WARNING', 'MEDIUM', 'Security headers were evaluated.', 'Configure CSP, X-Content-Type-Options and Referrer-Policy as appropriate.')
   ];
+  if (c.status >= 400) results.unshift(r('SECURITY-HTTP-STATUS', 'WARNING', 'HIGH', 'Target returned HTTP ' + c.status + '. The server may restrict automated access or return an error page.', 'Verify the response and check whether the target allows authorised automated scanning.', [{ url: c.url, message: 'HTTP response status: ' + c.status + '.' }]));
+  return results;
 };
 
 export async function scan(urlInput: string): Promise<ScanResult> {

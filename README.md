@@ -32,7 +32,7 @@ npm run build
 
 ## Architecture
 
-See [architecture](docs/architecture.md), [GIGW mapping](docs/gigw-rule-mapping.md), [methodology](docs/methodology.md), and [limitations](docs/limitations.md). The rule registry currently has **3 GIGW-related rules with executable checks** (one is partial) and **2 manual GIGW requirements**. Additional generic quality/security checks and axe-core rules are separate.
+See [architecture](docs/architecture.md), [GIGW mapping](docs/gigw-rule-mapping.md), [methodology](docs/methodology.md), [limitations](docs/limitations.md), and the [system implementation documentation](docs/implementation-documentation.md). The rule registry currently has **3 GIGW-related rules with executable checks** (one is partial) and **2 manual GIGW requirements**. Additional generic quality/security checks and axe-core rules are separate.
 
 ## Security
 
