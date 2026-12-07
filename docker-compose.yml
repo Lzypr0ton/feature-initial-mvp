@@ -7,3 +7,8 @@ services:
       SCAN_TIMEOUT: 30000
       MAX_PAGES: 25
       MAX_CONCURRENCY: 2
+      DATA_DIR: /app/data
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
+    volumes:
+      - ./data:/app/data

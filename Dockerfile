@@ -11,5 +11,6 @@ RUN npm install
 COPY . .
 RUN npm run build
 ENV PORT=3001
+ENV DATA_DIR=/app/data
 EXPOSE 3001
 CMD ["npm","run","start","-w","@gigw/api"]

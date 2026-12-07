@@ -17,7 +17,7 @@
 
 The GIGW Compliance Checker is a web application for assessing selected technical characteristics of a public website against a conservative subset of the Guidelines for Indian Government Websites (GIGW) 3.0. A user submits a URL through a React dashboard. An Express API validates the request and starts a scan. A Playwright-controlled Chromium browser loads the page, collects rendered page facts and response headers, and runs axe-core accessibility analysis and project-specific rules. The application returns a structured result containing statuses, severity, evidence, recommendations, and limitations. Users can review these findings in the dashboard or request a standalone HTML report.
 
-The system separates deterministic checks from partial checks and requirements that need manual assessment. It uses TypeScript across its API and shared rule engine, Vite for the web interface, Playwright for browser automation, and a Docker image whose bundled browser version is aligned with the Playwright package. The current implementation is a single-page, in-memory MVP: it does not persist scan history, crawl a multi-page site, or establish official conformance.
+The system separates deterministic checks from partial checks and requirements that need manual assessment. It uses TypeScript across its API and shared rule engine, Vite for the web interface, Playwright for browser automation, a repository-local JSON data store for scan history, and an optional OpenAI Responses API integration for developer-facing summaries. A Docker volume keeps the data file across container restarts. The application assesses one page per scan and does not establish official conformance.
 
 **Keywords:** GIGW 3.0, website accessibility, compliance assessment, Playwright, axe-core, React, Express, TypeScript.
 
@@ -41,7 +41,7 @@ Website reviewers need a repeatable way to inspect selected technical page chara
 
 ### 1.3 Scope
 
-One scan targets one page load. It extracts page facts, runs the registered rules and axe-core, and reports the findings. The current code does not implement the optional multi-page crawl, a user account system, persistent scan storage, an administrator console, or formal certification.
+One scan targets one page load. It extracts page facts, runs the registered rules and axe-core, reports the findings, and persists the result for history. The current code does not implement the optional multi-page crawl, user accounts, a multi-instance database, an administrator console, or formal certification.
 
 ## 2. Requirements and users
 
@@ -61,6 +61,9 @@ The expected user is a developer, website maintainer, or reviewer who wants an i
 | FR-06 | Display aggregate counts | Dashboard displays score and result counts from the returned scan. |
 | FR-07 | Return an HTML report | `GET /api/scans/:id/report` returns an escaped standalone HTML report after completion. |
 | FR-08 | Expose service health | `GET /api/health` returns `{ "status": "ok" }`. |
+| FR-09 | Persist and revisit assessments | API writes scan results to the local JSON store and exposes a recent history list. |
+| FR-10 | Save manual review with a scan | Checklist state is stored against the selected scan, not only in browser storage. |
+| FR-11 | Explain scan focus with AI | An explicit request generates an advisory summary from bounded structured findings when an API key is configured. |
 
 ### 2.3 Non-functional requirements
 
@@ -69,6 +72,8 @@ The expected user is a developer, website maintainer, or reviewer who wants an i
 - **Safety:** URLs are restricted to HTTP(S); obvious local/private targets and credential-bearing URLs are blocked before navigation.
 - **Traceability:** Findings use stable rule identifiers and include the source or method in the rule registry.
 - **Transparency:** Manual requirements and assessment limitations are shown separately.
+- **Persistence:** Scan results and per-scan reviewer checklist notes are saved to a local JSON file managed by the API.
+- **AI assistance:** Optional summaries use structured findings and keep the API key on the server.
 - **Build repeatability:** CI creates a lockfile from declared workspace dependencies, installs with `npm ci`, and runs quality gates.
 
 ## 3. System architecture
@@ -84,7 +89,8 @@ React + Vite dashboard  <------ JSON / polling ------>  Express API
                                    +------------------------+------------------+
                                    |                        |                  |
                                    v                        v                  v
-                           In-memory job Map          Playwright scanner   HTML report
+                           JSON scan store             Playwright scanner   HTML report
+                           History / checklist         OpenAI summary (optional)
                                                             |
                                           +-----------------+------------------+
                                           |                                    |
@@ -108,6 +114,8 @@ React + Vite dashboard  <------ JSON / polling ------>  Express API
 | Accessibility analysis | axe-core | Produces automated accessibility violations and associated evidence. |
 | Rule engine | Project TypeScript packages | Applies GIGW-mapped and generic deterministic checks. |
 | Reports | TypeScript HTML renderer | Escapes and renders scan results as standalone HTML. |
+| Persistence | Node.js file system / JSON | Atomically stores scan results, summaries, and per-scan checklist notes in `data/scans.json` (or `DATA_DIR`). |
+| AI summary | OpenAI Responses API via server-side `fetch` | Summarizes bounded structured findings on explicit user request; no page HTML or raw element snippets are sent. |
 | Build and tests | TypeScript, ESLint, Vitest, GitHub Actions | Compile, lint, execute tests, and build the web bundle. |
 | Container | `mcr.microsoft.com/playwright:v1.65.1-noble` | Supplies the operating system dependencies and browser build matching the installed Playwright package. |
 
@@ -153,9 +161,11 @@ The shared package keeps the API response and rule outputs structurally consiste
 
 ### 4.2 API and job handling
 
-`apps/api/src/index.ts` creates the Express application. JSON request bodies are limited to 10 KB. Scan jobs are stored in an in-memory `Map<string, ScanResult>`.
+`apps/api/src/index.ts` creates the Express application. JSON request bodies are limited to 20 KB. `apps/api/src/store.ts` manages the persisted scan collection in `DATA_DIR/scans.json` (default `./data/scans.json`). Writes are serialized and written to a temporary file before being renamed into place. Raw axe engine output is omitted from the persisted copy because the normalized rule findings already contain the evidence shown to users.
 
-The scan endpoint validates the submitted value, creates a UUID, stores a `queued` result, and starts the scanner asynchronously. The browser client polls the job endpoint until the result is no longer queued or running. Since storage is in memory, a process restart clears jobs; this is a known MVP limitation.
+The scan endpoint validates the submitted value, creates a UUID, persists a `queued` result, and starts the scanner asynchronously. The browser client polls the job endpoint until the result is no longer queued or running. `GET /api/scans` returns up to 100 compact history entries; `GET /api/scans/:id` returns one full result; `PATCH /api/scans/:id/checklist` stores that scan's manual review; and `GET /api/scans/:id/report` renders its printable report. The JSON store is intended for a single API process on a persistent filesystem, not concurrent replicas.
+
+`POST /api/scans/:id/summary` generates and persists an AI summary for a completed scan. A stored summary is returned without another provider request unless refresh is explicitly requested. The service sends the website host and up to 80 non-passing finding records (rule ID, status, severity, bounded message/recommendation, and selectors) to the OpenAI Responses API with `store: false`. It does not send scanned HTML, captured element markup, or checklist notes. The endpoint limits new summaries to five per client IP per hour per API process. The generated summary is advisory and the source findings remain authoritative. Without `OPENAI_API_KEY`, the endpoint returns a configuration error and deterministic scan features continue to work.
 
 #### API endpoints
 
@@ -163,7 +173,10 @@ The scan endpoint validates the submitted value, creates a UUID, stores a `queue
 |---|---|---|---|
 | `GET /api/health` | None | `200`, `{ "status": "ok" }` | — |
 | `POST /api/scans` | JSON `{ "url": "https://example.gov.in" }` | `202`, queued `ScanResult` with job ID | `400` for invalid URL or unsupported protocol. |
+| `GET /api/scans` | Optional `limit` query, maximum 100 | `200`, compact recent scan records | `500` if the data file cannot be read. |
 | `GET /api/scans/:id` | Job ID in path | `200`, current `ScanResult` | `404` if job is unknown. |
+| `PATCH /api/scans/:id/checklist` | Checklist object | `200`, saved checklist | `400` for invalid or oversized values; `404` if unknown. |
+| `POST /api/scans/:id/summary` | Completed scan ID and optional `{ "refresh": true }` | `200`, persisted or newly generated AI summary | `404` unknown; `409` unfinished; `429` per-IP hourly limit; `503` missing key; `502` provider error. |
 | `GET /api/scans/:id/report` | Job ID in path | `200`, `text/html` report after completion | `404` if unknown; `409` if not complete. |
 
 The API accepts HTTP and HTTPS URLs up to 2,048 characters. The scanner applies further URL validation before browser navigation. The API can also serve the built `apps/web/dist` files when run as a production server.
@@ -176,9 +189,9 @@ Receive POST /api/scans
   -> Parse with the standard URL parser
   -> Reject invalid, overlong, or non-HTTP(S) values
   -> Create UUID and queued result
-  -> Store queued result in memory
+  -> Persist queued result to DATA_DIR/scans.json
   -> Start scanner without holding the HTTP request open
-  -> Replace stored job with completed/error result
+  -> Replace persisted job with completed/error result
   -> Return HTTP 202 and queued result immediately
 ```
 
@@ -238,13 +251,14 @@ If there are no pass/fail results, the value is `null`. `WARNING`, `MANUAL`, and
 
 The UI is a React single-page application in `apps/web/src/main.tsx`, styled in `style.css`. Its top-level navigation switches between three views:
 
-- **Overview:** Four scan summary cards, a point-in-time severity breakdown, scan details, and priority findings. Trend charts are not shown because the current API has no scan-history store.
+- **Overview:** Four scan summary cards, a point-in-time severity breakdown, scan details, priority findings, and an on-demand AI developer-focus summary.
 - **Findings:** Status filters, text search across title/rule/location, expandable result rows, evidence, plain-language explanations, recommendations, contextual references, and a copy action with a visible and screen-reader confirmation. A report link opens the HTML report.
-- **Manual Checklist:** Keyboard and focus checks, content/context checks, and governance/document checks. Each item has a completion checkbox and optional notes. Completion and notes are saved in the current browser's local storage; they are not sent to the scan API.
+- **Manual Checklist:** Keyboard and focus checks, content/context checks, and governance/document checks. Each item has a completion checkbox and optional notes. For an open assessment, these values are saved with that scan in the API's JSON data file.
+- **History:** Shows recent stored assessments and opens a prior scan and its saved checklist for review.
 - **Shared navigation and assessment form:** Workspace context, reviewer badge, Overview / Findings / Manual Checklist navigation, and a prominent labeled URL form.
 - **Structured feedback:** Service and target errors appear in callouts; long technical errors are available in a disclosure. Certification and manual-review limitations remain visible in a separate notice.
 
-The summary cards are populated from the most recent scan in the current page session. Before the first scan, metrics display placeholders instead of historical values. The design avoids fabricated trend lines and labels the displayed result as point-in-time. Scan history is not stored or displayed as a persistent list in the current API.
+The dashboard loads compact records from the API history endpoint and requests a full result only when a reviewer opens an item. Metrics remain point-in-time for the selected scan; the interface does not imply a trend from unrelated assessments.
 
 The API base is controlled by the build-time `VITE_API_URL` setting. In Vite development mode, it defaults to `http://localhost:3001`.
 
@@ -302,19 +316,22 @@ The Vite dashboard normally starts at `http://localhost:5173`; the API defaults 
 | `SCAN_TIMEOUT` | Scanner | Browser navigation/page timeout in milliseconds; defaults to `30000`. |
 | `MAX_PAGES` | Not currently read | Reserved in `.env.example`; multi-page crawl is not implemented. |
 | `MAX_CONCURRENCY` | Not currently read | Reserved in `.env.example`; explicit scan concurrency control is not implemented. |
+| `DATA_DIR` | API | Directory for `scans.json`; defaults to `./data`. Keep it on persistent storage and back it up. |
+| `OPENAI_API_KEY` | API | Optional server-side key. Enables the explicit AI summary action. Never expose this as a `VITE_*` variable. |
+| `OPENAI_MODEL` | API | Optional model name; defaults to `gpt-4.1-mini`. |
 
 ### 7.3 Container build and deployment
 
-The root `Dockerfile` uses `mcr.microsoft.com/playwright:v1.65.1-noble`, matching the exact Playwright version in `packages/scanner/package.json`. It copies workspace manifests, installs dependencies, copies the source, runs the production build, exposes port 3001, and starts the API workspace. The API serves the built web assets from `apps/web/dist`.
+The root `Dockerfile` uses `mcr.microsoft.com/playwright:v1.65.1-noble`, matching the exact Playwright version in `packages/scanner/package.json`. It copies workspace manifests, installs dependencies, copies the source, runs the production build, exposes port 3001, and starts the API workspace. The API serves the built web assets from `apps/web/dist`. The container defaults `DATA_DIR` to `/app/data`; `docker-compose.yml` mounts the repository's ignored `./data` directory there so history survives container recreation.
 
 Build and run with Docker:
 
 ```sh
 docker build -t gigw-compliance-checker .
-docker run --rm -p 3001:3001 -e PORT=3001 gigw-compliance-checker
+docker run --rm -p 3001:3001 -e PORT=3001 -e DATA_DIR=/app/data -v "${PWD}/data:/app/data" --env-file .env gigw-compliance-checker
 ```
 
-Alternatively, `docker compose up --build` uses `docker-compose.yml` to expose the API on port 3001. A deployment platform must support the container’s Chromium dependencies and browser process. For a hosted deployment, configure the platform to build from the repository’s current branch and verify that its deployment uses the matching Dockerfile revision.
+Alternatively, `docker compose up --build` uses `docker-compose.yml` to expose the API on port 3001 and mount local storage. Put `OPENAI_API_KEY` in a local ignored `.env` file or configure it as a secret in the API host. A deployment platform must support the container's Chromium dependencies and browser process. Serverless filesystems such as the standard Vercel function filesystem are ephemeral/read-only for this use: deploying the API there does not make `scans.json` durable. Use a persistent-volume container host for this repository-local store, or replace the store with a managed database for Vercel or multi-instance deployment. The current server starts a long-running Express API and Playwright browser, so the repo's Docker deployment is the supported arrangement. Verify that the deployment uses the matching Dockerfile revision.
 
 ### 7.4 Continuous integration and dependency maintenance
 
@@ -328,8 +345,10 @@ The root npm overrides set minimum compatible versions for `body-parser`, `proxy
 - Scan only websites for which permission has been granted.
 - The current browser scan runs in a per-scan browser context, but production should also use container or equivalent process isolation and outbound-network restrictions.
 - URL validation blocks common local/private targets, but a network-level egress policy is still required for a production scanning service.
-- Scan jobs are kept in process memory; they are lost on restart and are not shared across multiple application instances.
-- The current MVP does not implement authentication, per-user authorisation, request rate limiting, durable audit logs, or persistent storage.
+- Scan history and checklist notes are stored as clear-text JSON on the API host. Protect and back up the data directory; the single-file store is not encrypted, multi-user, or suitable for concurrent API replicas.
+- The OpenAI key is read only by the API process. AI input is limited to structured findings and excludes page HTML and manual checklist notes; generated text is still untrusted advisory output.
+- OpenAI API usage may incur account charges. AI summaries are generated only when a reviewer requests them.
+- The current MVP does not implement authentication, per-user authorisation, request rate limiting, or durable audit logs.
 - Reports escape dynamic content before embedding it in HTML.
 - Avoid placing secrets or personal data in URLs submitted for assessment.
 
@@ -341,19 +360,21 @@ The root npm overrides set minimum compatible versions for `body-parser`, `proxy
 4. Governance, policy approvals, content quality, and organisational evidence need human review.
 5. Automated findings cannot establish legal compliance or official GIGW/STQC certification.
 6. PDF links are detected but the PDFs themselves are not inspected for accessibility.
-7. Scan history is not durable, and there is no production queue or concurrency controller.
-8. Network safety checks are not a substitute for production egress isolation, redirect validation, rate limits, and operational monitoring.
-9. The current score only summarizes implemented pass/fail checks and excludes manual, warning, and error statuses.
+7. The JSON history store assumes one API process with a persistent local filesystem; it does not provide multi-instance coordination, account separation, retention controls, or encryption at rest.
+8. There is no production job queue or concurrency controller. A process crash during a scan can leave its last persisted status as `queued`.
+9. Standard serverless deployment filesystems are not durable for the JSON store. A persistent container volume or database-backed adapter is needed for hosted Vercel API deployments.
+10. Network safety checks are not a substitute for production egress isolation, redirect validation, rate limits, and operational monitoring.
+11. The current score only summarizes implemented pass/fail checks and excludes manual, warning, and error statuses.
 
 ## 10. Future enhancements
 
-- Add a durable database and scan-job queue with controlled concurrency.
+- Replace the local JSON repository with a managed database and scan-job queue for multi-user, serverless, or horizontally scaled deployment.
 - Implement opt-in multi-page crawling with depth, page-count, and domain limits.
 - Enforce robust egress rules and redirect/DNS revalidation in the deployment network.
 - Add authentication, role-based access, rate limiting, and audit logging.
 - Add an axe incomplete-review workflow and richer status filters.
 - Add a documented PDF accessibility pipeline or a clear external review integration.
-- Add historical scan comparison only after durable and clearly scoped storage is available.
+- Add historical scan comparison with domain/account scoping after authentication and retention policy are implemented.
 - Expand the rule registry with source citations, deterministic fixtures, and human review notes for each new rule.
 
 ## 11. Conclusion

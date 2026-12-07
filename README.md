@@ -7,7 +7,7 @@ Open-source, developer-oriented technical assessment for Indian government websi
 ## Features
 
 - React dashboard with accessible controls, status badges, filtering-ready issue table, details drawer and clear loading/error states.
-- Express API: `POST /api/scans`, `GET /api/scans/:id`, `GET /api/scans/:id/report`, `GET /api/health`.
+- Express API: scan lifecycle, persistent scan history, per-scan checklist storage, optional AI summaries, reports, and health endpoint.
 - Playwright rendered-DOM scan, axe-core violations/incomplete/passes, custom plugin rules, evidence, JSON API response and HTML report.
 - SSRF controls: HTTP(S)-only, no URL credentials, localhost/private/loopback/link-local blocking, isolated browser contexts and bounded timeouts.
 - Explicit separation of GIGW, WCAG/axe, generic quality/security, and manual requirements.
@@ -36,7 +36,9 @@ See [architecture](docs/architecture.md), [GIGW mapping](docs/gigw-rule-mapping.
 
 ## Security
 
-Only scan websites you are authorised to test. Targets are treated as hostile. Production deployments should run Chromium in a container sandbox with egress allow-listing, add rate limiting and persistent storage, and review every dependency.
+Scan history and per-assessment checklist notes persist in `DATA_DIR/scans.json` (default `./data/scans.json`). The Docker Compose setup mounts `./data` so it survives container restarts. To enable on-demand AI summaries, set `OPENAI_API_KEY` for the API service; the key must never be exposed in a `VITE_*` variable. The API sends only bounded structured finding data to OpenAI, not captured page HTML. AI summaries are advisory and may incur API charges.
+
+The local JSON store requires one API process and a persistent writable filesystem. It is not durable on standard Vercel serverless filesystems and is not suitable for multiple API replicas. For that deployment shape, use a persistent-volume host for the API or replace this storage adapter with a managed database. Only scan websites you are authorised to test. Targets are treated as hostile. Production deployments should run Chromium in a container sandbox with egress allow-listing, add rate limiting, and review every dependency.
 
 ## Contributing and license
 

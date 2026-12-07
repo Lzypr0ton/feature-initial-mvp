@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
@@ -19,9 +19,12 @@ type Result = {
   error?: string;
   summary?: { passed: number; failed: number; warnings: number; manual: number; errors: number; automatedPassRate: number | null };
   ruleResults?: Finding[];
+  aiSummary?: { text: string; generatedAt: string; model: string };
+  checklist?: ChecklistState;
   limitations: string[];
 };
-type View = 'overview' | 'findings' | 'checklist';
+type HistoryItem = Pick<Result, 'id' | 'url' | 'status' | 'createdAt' | 'completedAt' | 'summary' | 'aiSummary'> & { findingCount: number };
+type View = 'overview' | 'findings' | 'checklist' | 'history';
 type Filter = 'ALL' | 'FAIL' | 'WARNING' | 'MANUAL' | 'PASS';
 type ChecklistState = Record<string, { checked: boolean; note: string }>;
 
@@ -65,6 +68,7 @@ function Icon({ name }: { name: string }) {
     overview: 'M3 3h7v7H3z M14 3h7v7h-7z M14 14h7v7h-7z M3 14h7v7H3z',
     findings: 'M4 5h16 M4 12h16 M4 19h10 M2 5h.01 M2 12h.01 M2 19h.01',
     checklist: 'M9 6h11 M9 12h11 M9 18h11 M3 6l1 1 2-2 M3 12l1 1 2-2 M3 18l1 1 2-2',
+    history: 'M3 12a9 9 0 1 0 2.64-6.36L3 8 M3 3v5h5 M12 7v5l3 2',
     scan: 'M4 7V4h3 M17 4h3v3 M20 17v3h-3 M7 20H4v-3 M8 12h8 M12 8v8',
     info: 'M12 11v5 M12 8h.01 M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0Z',
   };
@@ -101,7 +105,7 @@ function useManualChecklist() {
     ...previous,
     [id]: { checked: previous[id]?.checked ?? false, note: previous[id]?.note ?? '', ...patch },
   }));
-  return { state, update };
+  return { state, update, replace: setState };
 }
 
 function explanationFor(finding: Finding) {
@@ -160,8 +164,35 @@ function App() {
   const [announcement, setAnnouncement] = useState('');
   const [copyError, setCopyError] = useState('');
   const [copiedId, setCopiedId] = useState<string>();
-  const { state: checklist, update: updateChecklist } = useManualChecklist();
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [historyError, setHistoryError] = useState('');
+  const [summaryBusy, setSummaryBusy] = useState(false);
+  const [summaryError, setSummaryError] = useState('');
+  const { state: checklist, update: updateChecklist, replace: replaceChecklist } = useManualChecklist();
   const findings = scan?.ruleResults ?? [];
+
+  const refreshHistory = useCallback(async () => {
+    try {
+      const response = await fetch(`${api}/api/scans`);
+      if (!response.ok) throw new Error('Could not load saved assessments.');
+      setHistory(await response.json() as HistoryItem[]);
+      setHistoryError('');
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : 'Could not load saved assessments.');
+    }
+  }, []);
+
+  useEffect(() => { void refreshHistory(); }, []);
+
+  useEffect(() => {
+    if (!scan?.id || scan.status !== 'complete') return;
+    const timer = window.setTimeout(() => {
+      void fetch(`${api}/api/scans/${encodeURIComponent(scan.id)}/checklist`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ checklist }),
+      }).then(() => refreshHistory()).catch(() => undefined);
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [scan?.id, scan?.status, checklist]);
 
   const counts = useMemo(() => ({
     passed: findings.filter(item => item.status === 'PASS').length,
@@ -183,6 +214,7 @@ function App() {
     event.preventDefault();
     setBusy(true);
     setScan(undefined);
+    replaceChecklist({});
     setExpanded(undefined);
     setView('overview');
     try {
@@ -198,6 +230,7 @@ function App() {
         return;
       }
       setScan(body as Result);
+      void refreshHistory();
     } catch {
       setScan({ id: '', status: 'error', url, limitations: [], error: 'Could not connect to the assessment service. Check that the API is running and try again.' });
       setBusy(false);
@@ -227,6 +260,34 @@ function App() {
     }, 1000);
     return () => { stopped = true; window.clearInterval(timer); };
   }, [scan?.id, scan?.status]);
+
+  const openSavedScan = async (id: string) => {
+    try {
+      const response = await fetch(`${api}/api/scans/${encodeURIComponent(id)}`);
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.error ?? 'Could not open saved assessment.');
+      setScan(body as Result);
+      replaceChecklist((body.checklist ?? {}) as ChecklistState);
+      setView('overview');
+      setSummaryError('');
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : 'Could not open saved assessment.');
+    }
+  };
+
+  const generateSummary = async () => {
+    if (!scan) return;
+    setSummaryBusy(true); setSummaryError('');
+    try {
+      const response = await fetch(`${api}/api/scans/${encodeURIComponent(scan.id)}/summary`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ refresh: Boolean(scan.aiSummary) }) });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.error ?? 'Could not generate the AI summary.');
+      setScan(previous => previous ? { ...previous, aiSummary: body.aiSummary } : previous);
+      void refreshHistory();
+    } catch (error) {
+      setSummaryError(error instanceof Error ? error.message : 'Could not generate the AI summary.');
+    } finally { setSummaryBusy(false); }
+  };
 
   const copyRecommendation = async (finding: Finding, id: string) => {
     const text = exampleFor(finding);
@@ -259,7 +320,7 @@ function App() {
   };
 
   const completedItems = checklistItems.filter(item => checklist[item.id]?.checked).length;
-  const activeLabel: Record<View, string> = { overview: 'Overview', findings: 'Findings', checklist: 'Manual Checklist' };
+  const activeLabel: Record<View, string> = { overview: 'Overview', findings: 'Findings', checklist: 'Manual Checklist', history: 'History' };
 
   return <div className="app-shell">
     <header className="topbar">
@@ -272,8 +333,8 @@ function App() {
     </header>
 
     <nav className="primary-nav" aria-label="Main navigation">
-      {(['overview', 'findings', 'checklist'] as View[]).map(item => <button key={item} className={`nav-tab ${view === item ? 'active' : ''}`} aria-current={view === item ? 'page' : undefined} onClick={() => setView(item)}>
-        <Icon name={item} />{activeLabel[item]}{item === 'findings' && scan && <span className="tab-count">{findings.length}</span>}
+      {(['overview', 'findings', 'checklist', 'history'] as View[]).map(item => <button key={item} className={`nav-tab ${view === item ? 'active' : ''}`} aria-current={view === item ? 'page' : undefined} onClick={() => { setView(item); if (item === 'history') void refreshHistory(); }}>
+        <Icon name={item} />{activeLabel[item] ?? 'History'}{item === 'findings' && scan && <span className="tab-count">{findings.length}</span>}
       </button>)}
     </nav>
 
@@ -294,9 +355,10 @@ function App() {
         <span className="callout-icon" aria-hidden="true">!</span><div><h2 id="http-warning-title">The target returned an HTTP error response</h2><p>{scan.ruleResults.find(item => item.ruleId === 'SECURITY-HTTP-STATUS')?.message}</p><p className="callout-help">The page may be incomplete or blocked from automated access. Treat its findings as partial until the response is reviewed.</p></div>
       </section>}
 
-      {view === 'overview' && <OverviewView scan={scan} findings={findings} counts={counts} severityCounts={severityCounts} busy={busy} onNavigate={setView} />}
+      {view === 'overview' && <OverviewView scan={scan} findings={findings} counts={counts} severityCounts={severityCounts} busy={busy} summaryBusy={summaryBusy} summaryError={summaryError} onGenerateSummary={generateSummary} onNavigate={setView} />}
       {view === 'findings' && <FindingsView scan={scan} findings={filteredFindings} count={findings.length} filter={filter} query={query} expanded={expanded} copiedId={copiedId} copyError={copyError} onFilter={setFilter} onQuery={setQuery} onExpand={setExpanded} onCopy={copyRecommendation} />}
       {view === 'checklist' && <ChecklistView state={checklist} completed={completedItems} onUpdate={updateChecklist} />}
+      {view === 'history' && <HistoryView history={history} error={historyError} onOpen={openSavedScan} />}
 
       <LimitationsNotice />
       <footer className="page-footer"><span>GIGW Insights</span><span>Automated technical assessment · Human review remains essential</span></footer>
@@ -305,12 +367,15 @@ function App() {
   </div>;
 }
 
-function OverviewView({ scan, findings, counts, severityCounts, busy, onNavigate }: {
+function OverviewView({ scan, findings, counts, severityCounts, busy, summaryBusy, summaryError, onGenerateSummary, onNavigate }: {
   scan?: Result;
   findings: Finding[];
   counts: { passed: number; failed: number; warnings: number; manual: number };
   severityCounts: { severity: string; count: number }[];
   busy: boolean;
+  summaryBusy: boolean;
+  summaryError: string;
+  onGenerateSummary: () => void;
   onNavigate: (view: View) => void;
 }) {
   const score = scan?.summary?.automatedPassRate;
@@ -338,10 +403,23 @@ function OverviewView({ scan, findings, counts, severityCounts, busy, onNavigate
         <button className="text-button" onClick={() => onNavigate('findings')}>Review all findings <span aria-hidden="true">→</span></button>
       </section>
     </div>}
+    {scan?.status === 'complete' && <section className="panel ai-summary-panel" aria-labelledby="ai-summary-title">
+      <div className="panel-heading"><div><span className="eyebrow">AI ASSISTED REVIEW</span><h3 id="ai-summary-title">Developer focus summary</h3><p>Generated from this scan’s structured findings. Review recommendations before applying them.</p></div><button className="secondary-button" onClick={onGenerateSummary} disabled={summaryBusy}>{summaryBusy ? 'Summarizing…' : scan.aiSummary ? 'Refresh summary' : 'Generate AI summary'}</button></div>
+      {summaryError && <p className="inline-error" role="alert">{summaryError}</p>}
+      {scan.aiSummary ? <><div className="ai-summary-text">{scan.aiSummary.text}</div><p className="ai-summary-meta">Generated {new Date(scan.aiSummary.generatedAt).toLocaleString()} using {scan.aiSummary.model}. AI guidance is advisory and grounded in the findings shown below.</p></> : <p className="ai-summary-empty">Generate a concise explanation of the main issues and what a developer should review first. Requires an API server configured with an OpenAI API key.</p>}
+    </section>}
     {scan?.status === 'complete' && findings.length > 0 && <section className="panel preview-panel"><div className="panel-heading"><div><h3>Priority findings</h3><p>First items from this assessment</p></div><button className="text-button" onClick={() => onNavigate('findings')}>Open findings <span aria-hidden="true">→</span></button></div>
       <div className="preview-list">{findings.filter(item => item.status === 'FAIL' || item.status === 'WARNING').slice(0, 3).map((finding, index) => <div className="preview-row" key={`${finding.ruleId}-${index}`}><StatusBadge status={finding.status} /><SeverityBadge severity={finding.severity} /><span className="preview-title">{finding.message}</span><code>{finding.ruleId}</code></div>)}</div>
       {findings.every(item => item.status !== 'FAIL' && item.status !== 'WARNING') && <p className="no-priority">No failed or warning findings in this assessment.</p>}
     </section>}
+  </section>;
+}
+
+function HistoryView({ history, error, onOpen }: { history: HistoryItem[]; error: string; onOpen: (id: string) => void }) {
+  return <section className="view-section" aria-labelledby="history-title">
+    <div className="section-heading"><div><span className="eyebrow">SAVED ASSESSMENTS</span><h2 id="history-title">Assessment history</h2><p>Completed and in-progress scans saved by this API service.</p></div><span className="summary-chip">{history.length} recent</span></div>
+    {error && <div className="callout callout-error" role="alert"><span className="callout-icon" aria-hidden="true">!</span><div><h2>History could not be loaded</h2><p>{error}</p></div></div>}
+    {history.length === 0 ? <div className="panel history-empty"><h3>No saved assessments yet</h3><p>Run a website assessment. Results will appear here and remain available after the API restarts when its data directory is persistent.</p></div> : <div className="panel history-table-wrap"><div className="history-table" role="table" aria-label="Saved assessments"><div className="history-row history-head" role="row"><span role="columnheader">Website</span><span role="columnheader">Date</span><span role="columnheader">Status</span><span role="columnheader">Findings</span><span role="columnheader">Action</span></div>{history.map(item => <div className="history-row" role="row" key={item.id}><span className="history-site" role="cell"><b>{safeHost(item.url)}</b><small>{item.url}</small></span><span role="cell">{item.completedAt ? new Date(item.completedAt).toLocaleString() : item.createdAt ? new Date(item.createdAt).toLocaleString() : '—'}</span><span role="cell"><StatusBadge status={item.status.toUpperCase()} /></span><span role="cell">{item.findingCount}</span><span role="cell"><button className="text-button" onClick={() => onOpen(item.id)}>Open assessment →</button></span></div>)}</div></div>}
   </section>;
 }
 
@@ -406,7 +484,7 @@ function ChecklistView({ state, completed, onUpdate }: { state: ChecklistState; 
   const percent = Math.round(completed / checklistItems.length * 100);
   return <section className="view-section" aria-labelledby="checklist-title">
     <div className="section-heading"><div><span className="eyebrow">HUMAN REVIEW</span><h2 id="checklist-title">Manual verification checklist</h2><p>Record checks that need context, a person, or organisational evidence.</p></div><span className="summary-chip checklist-progress-label">{completed} / {checklistItems.length} completed</span></div>
-    <section className="panel checklist-progress"><div className="progress-label"><span>Checklist progress</span><b>{percent}%</b></div><div className="progress-track" role="progressbar" aria-label="Manual checklist completion" aria-valuemin={0} aria-valuemax={checklistItems.length} aria-valuenow={completed}><span style={{ width: `${percent}%` }} /></div><p>Checklist notes are saved in this browser only. They are not sent to the scan API or included in the scan report.</p></section>
+    <section className="panel checklist-progress"><div className="progress-label"><span>Checklist progress</span><b>{percent}%</b></div><div className="progress-track" role="progressbar" aria-label="Manual checklist completion" aria-valuemin={0} aria-valuemax={checklistItems.length} aria-valuenow={completed}><span style={{ width: `${percent}%` }} /></div><p>When an assessment is open, checklist notes are saved with that assessment on the API server. They are not included in AI prompts.</p></section>
     <div className="checklist-groups">{checklistGroups.map(group => <section className="panel checklist-group" key={group.title}><div className="panel-heading"><div><h3>{group.title}</h3><p>{group.description}</p></div><span className="group-count">{group.items.filter(item => state[item.id]?.checked).length}/{group.items.length}</span></div>
       <div className="checklist-items">{group.items.map(item => <article className="checklist-item" key={item.id}><div className="check-item-main"><label className="checkbox-label"><input type="checkbox" checked={state[item.id]?.checked ?? false} onChange={event => onUpdate(item.id, { checked: event.target.checked })} /><span className="custom-checkbox" aria-hidden="true">{state[item.id]?.checked ? '✓' : ''}</span><span className="check-title">{item.title}</span></label><span className={`badge ${state[item.id]?.checked ? 'status-pass' : 'status-manual'}`}>{state[item.id]?.checked ? '✓ Reviewed' : '◷ Review'}</span></div><p>{item.guidance}</p><label className="note-label" htmlFor={`note-${item.id}`}>Reviewer note <span>(optional)</span></label><textarea id={`note-${item.id}`} rows={2} placeholder="Add evidence, context, or follow-up…" value={state[item.id]?.note ?? ''} onChange={event => onUpdate(item.id, { note: event.target.value })} /></article>)}</div>
     </section>)}</div>
