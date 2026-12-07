@@ -17,7 +17,7 @@
 
 The GIGW Compliance Checker is a web application for assessing selected technical characteristics of a public website against a conservative subset of the Guidelines for Indian Government Websites (GIGW) 3.0. A user submits a URL through a React dashboard. An Express API validates the request and starts a scan. A Playwright-controlled Chromium browser loads the page, collects rendered page facts and response headers, and runs axe-core accessibility analysis and project-specific rules. The application returns a structured result containing statuses, severity, evidence, recommendations, and limitations. Users can review these findings in the dashboard or request a standalone HTML report.
 
-The system separates deterministic checks from partial checks and requirements that need manual assessment. It uses TypeScript across its API and shared rule engine, Vite for the web interface, Playwright for browser automation, a repository-local JSON data store for scan history, and an optional OpenAI Responses API integration for developer-facing summaries. A Docker volume keeps the data file across container restarts. The application assesses one page per scan and does not establish official conformance.
+The system separates deterministic checks from partial checks and requirements that need manual assessment. It uses TypeScript across its API and shared rule engine, Vite for the web interface, Playwright for browser automation, a repository-local JSON data store for scan history, and optional Gemini or OpenAI APIs for developer-facing summaries. A Docker volume keeps the data file across container restarts. The application assesses one page per scan and does not establish official conformance.
 
 **Keywords:** GIGW 3.0, website accessibility, compliance assessment, Playwright, axe-core, React, Express, TypeScript.
 
@@ -90,7 +90,7 @@ React + Vite dashboard  <------ JSON / polling ------>  Express API
                                    |                        |                  |
                                    v                        v                  v
                            JSON scan store             Playwright scanner   HTML report
-                           History / checklist         OpenAI summary (optional)
+                           History / checklist         Gemini / OpenAI summary
                                                             |
                                           +-----------------+------------------+
                                           |                                    |
@@ -115,7 +115,7 @@ React + Vite dashboard  <------ JSON / polling ------>  Express API
 | Rule engine | Project TypeScript packages | Applies GIGW-mapped and generic deterministic checks. |
 | Reports | TypeScript HTML renderer | Escapes and renders scan results as standalone HTML. |
 | Persistence | Node.js file system / JSON | Atomically stores scan results, summaries, and per-scan checklist notes in `data/scans.json` (or `DATA_DIR`). |
-| AI summary | OpenAI Responses API via server-side `fetch` | Summarizes bounded structured findings on explicit user request; no page HTML or raw element snippets are sent. |
+| AI summary | Gemini `generateContent` or OpenAI Responses API via server-side `fetch` | Summarizes bounded structured findings on explicit user request; no page HTML or raw element snippets are sent. Gemini is preferred when its key is configured. |
 | Build and tests | TypeScript, ESLint, Vitest, GitHub Actions | Compile, lint, execute tests, and build the web bundle. |
 | Container | `mcr.microsoft.com/playwright:v1.65.1-noble` | Supplies the operating system dependencies and browser build matching the installed Playwright package. |
 
@@ -165,7 +165,7 @@ The shared package keeps the API response and rule outputs structurally consiste
 
 The scan endpoint validates the submitted value, creates a UUID, persists a `queued` result, and starts the scanner asynchronously. The browser client polls the job endpoint until the result is no longer queued or running. `GET /api/scans` returns up to 100 compact history entries; `GET /api/scans/:id` returns one full result; `PATCH /api/scans/:id/checklist` stores that scan's manual review; and `GET /api/scans/:id/report` renders its printable report. The JSON store is intended for a single API process on a persistent filesystem, not concurrent replicas.
 
-`POST /api/scans/:id/summary` generates and persists an AI summary for a completed scan. A stored summary is returned without another provider request unless refresh is explicitly requested. The service sends the website host and up to 80 non-passing finding records (rule ID, status, severity, bounded message/recommendation, and selectors) to the OpenAI Responses API with `store: false`. It does not send scanned HTML, captured element markup, or checklist notes. The endpoint limits new summaries to five per client IP per hour per API process. The generated summary is advisory and the source findings remain authoritative. Without `OPENAI_API_KEY`, the endpoint returns a configuration error and deterministic scan features continue to work.
+`POST /api/scans/:id/summary` generates and persists an AI summary for a completed scan. A stored summary is returned without another provider request unless refresh is explicitly requested. The service sends the website host and up to 80 non-passing finding records (rule ID, status, severity, bounded message/recommendation, and selectors). Gemini is used when `GEMINI_API_KEY` is configured; otherwise OpenAI is used when `OPENAI_API_KEY` is configured. Gemini requests use its `generateContent` REST endpoint. OpenAI requests use the Responses API with `store: false`. Neither provider receives scanned HTML, captured element markup, or checklist notes. The endpoint limits new summaries to five per client IP per hour per API process. The generated summary is advisory and the source findings remain authoritative. Without a configured provider key, the endpoint returns a configuration error and deterministic scan features continue to work.
 
 #### API endpoints
 
@@ -317,8 +317,11 @@ The Vite dashboard normally starts at `http://localhost:5173`; the API defaults 
 | `MAX_PAGES` | Not currently read | Reserved in `.env.example`; multi-page crawl is not implemented. |
 | `MAX_CONCURRENCY` | Not currently read | Reserved in `.env.example`; explicit scan concurrency control is not implemented. |
 | `DATA_DIR` | API | Directory for `scans.json`; defaults to `./data`. Keep it on persistent storage and back it up. |
-| `OPENAI_API_KEY` | API | Optional server-side key. Enables the explicit AI summary action. Never expose this as a `VITE_*` variable. |
-| `OPENAI_MODEL` | API | Optional model name; defaults to `gpt-4.1-mini`. |
+| `AI_PROVIDER` | API | Optional explicit provider, `gemini` or `openai`; defaults to Gemini when its key exists, otherwise OpenAI. |
+| `GEMINI_API_KEY` | API | Optional Google AI Studio key. Enables Gemini's currently available free-tier access when the selected project/model/quota permits it. Keep it server-side. |
+| `GEMINI_MODEL` | API | Optional Gemini model; defaults to `gemini-3.8-flash`. |
+| `OPENAI_API_KEY` | API | Optional OpenAI server-side key used if OpenAI is selected or Gemini is not configured. Never expose as a `VITE_*` variable. |
+| `OPENAI_MODEL` | API | Optional OpenAI model name; defaults to `gpt-4.1-mini`. |
 
 ### 7.3 Container build and deployment
 
@@ -331,7 +334,7 @@ docker build -t gigw-compliance-checker .
 docker run --rm -p 3001:3001 -e PORT=3001 -e DATA_DIR=/app/data -v "${PWD}/data:/app/data" --env-file .env gigw-compliance-checker
 ```
 
-Alternatively, `docker compose up --build` uses `docker-compose.yml` to expose the API on port 3001 and mount local storage. Put `OPENAI_API_KEY` in a local ignored `.env` file or configure it as a secret in the API host. A deployment platform must support the container's Chromium dependencies and browser process. Serverless filesystems such as the standard Vercel function filesystem are ephemeral/read-only for this use: deploying the API there does not make `scans.json` durable. Use a persistent-volume container host for this repository-local store, or replace the store with a managed database for Vercel or multi-instance deployment. The current server starts a long-running Express API and Playwright browser, so the repo's Docker deployment is the supported arrangement. Verify that the deployment uses the matching Dockerfile revision.
+Alternatively, `docker compose up --build` uses `docker-compose.yml` to expose the API on port 3001 and mount local storage. Add `GEMINI_API_KEY` to a local ignored `.env` file or configure it as a secret in the API host. The Gemini free tier currently offers free input/output token access to eligible models with limits, and Google states free-tier content may be used to improve its products; avoid sending sensitive content. An OpenAI key is an optional alternative. A deployment platform must support the container's Chromium dependencies and browser process. Serverless filesystems such as the standard Vercel function filesystem are ephemeral/read-only for this use: deploying the API there does not make `scans.json` durable. Use a persistent-volume container host for this repository-local store, or replace the store with a managed database for Vercel or multi-instance deployment. The current server starts a long-running Express API and Playwright browser, so the repo's Docker deployment is the supported arrangement. Verify that the deployment uses the matching Dockerfile revision.
 
 ### 7.4 Continuous integration and dependency maintenance
 
@@ -346,8 +349,8 @@ The root npm overrides set minimum compatible versions for `body-parser`, `proxy
 - The current browser scan runs in a per-scan browser context, but production should also use container or equivalent process isolation and outbound-network restrictions.
 - URL validation blocks common local/private targets, but a network-level egress policy is still required for a production scanning service.
 - Scan history and checklist notes are stored as clear-text JSON on the API host. Protect and back up the data directory; the single-file store is not encrypted, multi-user, or suitable for concurrent API replicas.
-- The OpenAI key is read only by the API process. AI input is limited to structured findings and excludes page HTML and manual checklist notes; generated text is still untrusted advisory output.
-- OpenAI API usage may incur account charges. AI summaries are generated only when a reviewer requests them.
+- Provider keys are read only by the API process. AI input is limited to structured findings and excludes page HTML and manual checklist notes; generated text is still untrusted advisory output.
+- Gemini free-tier quota/model availability can change; free-tier prompts may be used to improve Google's products. OpenAI may incur charges. AI summaries are generated only when a reviewer requests them.
 - The current MVP does not implement authentication, per-user authorisation, request rate limiting, or durable audit logs.
 - Reports escape dynamic content before embedding it in HTML.
 - Avoid placing secrets or personal data in URLs submitted for assessment.
@@ -384,5 +387,7 @@ The GIGW Compliance Checker implements a layered workflow that connects a dashbo
 ## References
 
 1. National Informatics Centre / Ministry of Electronics and Information Technology, *Guidelines for Indian Government Websites (GIGW) 3.0*, <https://guidelines.india.gov.in/gigw3/>.
-2. Project architecture and design notes: `docs/architecture.md`, `docs/methodology.md`, `docs/limitations.md`, and `docs/gigw-rule-mapping.md`.
-3. Project source code: `apps/`, `packages/`, and `.github/workflows/`.
+2. Google AI for Developers, Gemini API [key setup](https://ai.google.dev/gemini-api/docs/api-key) and [pricing/free-tier details](https://ai.google.dev/gemini-api/docs/pricing).
+3. OpenAI, [Responses API quickstart](https://developers.openai.com/api/docs/quickstart).
+4. Project architecture and design notes: `docs/architecture.md`, `docs/methodology.md`, `docs/limitations.md`, and `docs/gigw-rule-mapping.md`.
+5. Project source code: `apps/`, `packages/`, and `.github/workflows/`.

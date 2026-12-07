@@ -36,7 +36,7 @@ See [architecture](docs/architecture.md), [GIGW mapping](docs/gigw-rule-mapping.
 
 ## Security
 
-Scan history and per-assessment checklist notes persist in `DATA_DIR/scans.json` (default `./data/scans.json`). The Docker Compose setup mounts `./data` so it survives container restarts. To enable on-demand AI summaries, set `OPENAI_API_KEY` for the API service; the key must never be exposed in a `VITE_*` variable. The API sends only bounded structured finding data to OpenAI, not captured page HTML. AI summaries are advisory and may incur API charges.
+Scan history and per-assessment checklist notes persist in `DATA_DIR/scans.json` (default `./data/scans.json`). The Docker Compose setup mounts `./data` so it survives container restarts. For on-demand AI summaries, [create a Gemini API key in Google AI Studio](https://aistudio.google.com/apikey) and set `GEMINI_API_KEY` on the API service to use Google's free tier, or configure `OPENAI_API_KEY` as an alternative. Keys must never be exposed in a `VITE_*` variable. The API sends only bounded structured finding data, not captured page HTML. Gemini's free-tier availability is limited by quota and its prompts may be used to improve Google products; do not send sensitive data.
 
 The local JSON store requires one API process and a persistent writable filesystem. It is not durable on standard Vercel serverless filesystems and is not suitable for multiple API replicas. For that deployment shape, use a persistent-volume host for the API or replace this storage adapter with a managed database. Only scan websites you are authorised to test. Targets are treated as hostile. Production deployments should run Chromium in a container sandbox with egress allow-listing, add rate limiting, and review every dependency.
 
