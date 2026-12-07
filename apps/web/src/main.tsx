@@ -328,7 +328,6 @@ function App() {
         <span className="brand-mark" aria-hidden="true"><span>G</span></span>
         <span className="brand-name">GIGW <b>Insights</b></span>
       </a>
-      <div className="topbar-context"><span className="workspace-dot" aria-hidden="true">G</span><span><b>Website Assessment</b><small>Compliance workspace</small></span></div>
       <div className="profile" aria-label="Reviewer profile"><span className="profile-avatar">R</span><span className="profile-label">Reviewer</span></div>
     </header>
 
