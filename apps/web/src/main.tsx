@@ -27,6 +27,7 @@ type HistoryItem = Pick<Result, 'id' | 'url' | 'status' | 'createdAt' | 'complet
 type View = 'overview' | 'findings' | 'checklist' | 'history';
 type Filter = 'ALL' | 'FAIL' | 'WARNING' | 'MANUAL' | 'PASS';
 type ChecklistState = Record<string, { checked: boolean; note: string }>;
+type Theme = 'light' | 'dark';
 
 const api = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:3001' : '');
 const checklistKey = 'gigw-insights-manual-checklist-v1';
@@ -154,6 +155,12 @@ function referenceFor(finding: Finding) {
 }
 
 function App() {
+  const [theme, setTheme] = useState<Theme>(() => {
+    let saved: string | null = null;
+    try { saved = localStorage.getItem('gigw-insights-theme'); } catch { /* Use the system setting when storage is unavailable. */ }
+    if (saved === 'light' || saved === 'dark') return saved;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  });
   const [view, setView] = useState<View>('overview');
   const [url, setUrl] = useState('');
   const [scan, setScan] = useState<Result>();
@@ -170,6 +177,11 @@ function App() {
   const [summaryError, setSummaryError] = useState('');
   const { state: checklist, update: updateChecklist, replace: replaceChecklist } = useManualChecklist();
   const findings = scan?.ruleResults ?? [];
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem('gigw-insights-theme', theme); } catch { /* Theme still applies for this session. */ }
+  }, [theme]);
 
   const refreshHistory = useCallback(async () => {
     try {
@@ -328,6 +340,7 @@ function App() {
         <span className="brand-mark" aria-hidden="true"><span>G</span></span>
         <span className="brand-name">GIGW <b>Insights</b></span>
       </a>
+      <button className="theme-toggle" type="button" aria-pressed={theme === 'dark'} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`} title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`} onClick={() => setTheme(current => current === 'dark' ? 'light' : 'dark')}><span aria-hidden="true">{theme === 'dark' ? '☀' : '☾'}</span><span className="theme-toggle-label">{theme === 'dark' ? 'Light mode' : 'Dark mode'}</span></button>
       <div className="profile" aria-label="Reviewer profile"><span className="profile-avatar">R</span><span className="profile-label">Reviewer</span></div>
     </header>
 
